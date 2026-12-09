@@ -82,3 +82,34 @@ def test_render_makes_1080x1920_with_sound_and_subtitles(tmp_path):
     subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc=s=1280x720:d=2", "-f", "lavfi", "-i", "sine=d=2",
                     "-c:v", "libx264", "-c:a", "aac", "-shortest", str(src)], check=True)
     media.render(src, dst, tmp_path, "Привет мир", "kanal", [(0.2, 0.8, "тест"), (0.8, 1.5, "слова")], 2)  # raises when not 1080x1920 with audio
+
+
+QCFG = {"daily_slots": [12, 17, 21], "tz_offset": 5}
+
+
+def utc(day, hour):  # a UTC moment; local (Almaty) time is +5 h
+    return datetime(2026, 12, day, hour, 5, tzinfo=timezone.utc)
+
+
+def posted(at, status="now"):
+    return {"status": status, "at": at.isoformat()}
+
+
+def test_quota_catches_up_missed_slots_and_stops_at_three_a_day():
+    import quota
+    assert quota.due({}, QCFG, utc(9, 6)) == 0  # 11:05 local, the first slot has not started
+    assert quota.due({}, QCFG, utc(9, 7)) == 1  # 12:05
+    assert quota.due({}, QCFG, utc(9, 17)) == 3  # 22:05, nothing posted all day: three are owed (posted one per run)
+    state = {"a": posted(utc(9, 7)), "b": posted(utc(9, 12))}
+    assert quota.due(state, QCFG, utc(9, 13)) == 0  # 18:05, two slots, two posts
+    assert quota.due(state, QCFG, utc(9, 16)) == 1  # 21:05
+    state["c"] = posted(utc(9, 16))
+    assert quota.due(state, QCFG, utc(9, 18)) == 0  # 3 posts, the day is done
+
+
+def test_quota_ignores_errors_rejections_and_other_days_and_uses_local_date():
+    import quota
+    state = {"e": posted(utc(9, 7), "error"), "r": posted(utc(9, 7), "rejected"), "y": posted(utc(8, 8))}
+    assert quota.due(state, QCFG, utc(9, 7)) == 1
+    late = {"z": posted(utc(8, 20))}  # 01:05 local on the 9th: counts for the 9th, not the 8th
+    assert quota.due(late, QCFG, utc(9, 7)) == 0

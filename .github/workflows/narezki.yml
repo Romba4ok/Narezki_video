@@ -1,9 +1,11 @@
 name: narezki
-# 12:00 / 17:00 / 21:00 Asia/Almaty (UTC+5), one clip per run. GitHub cron is often late or skipped (Music_video had the same):
-# an external pinger (cron-job.org POST .../actions/workflows/narezki.yml/dispatches) can call workflow_dispatch too, state.json prevents repeats.
+# Quota: 3 clips a day, slots 12:00 / 17:00 / 21:00 Asia/Almaty (UTC+5, config.json daily_slots). GitHub cron is often late or skipped,
+# so it fires every hour 12:05-23:05 Almaty; quota.py counts the slots that have started minus today's posts (state.json) and the run
+# posts one missing clip or ends in seconds. A skipped cron is made up by the next hourly one. Manual runs (workflow_dispatch) ignore the quota.
+# An external pinger (cron-job.org POST .../actions/workflows/narezki.yml/dispatches) can still call workflow_dispatch, state.json prevents repeats.
 on:
   schedule:
-    - cron: "0 7,12,16 * * *"
+    - cron: "5 7-18 * * *"
   workflow_dispatch:
     inputs:
       mode:
@@ -23,22 +25,33 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
+      - name: Quota (clips still owed today)
+        id: quota
+        if: github.event_name == 'schedule'
+        run: python3 quota.py | tee -a "$GITHUB_STEP_SUMMARY"
       - uses: actions/setup-python@v5
+        if: github.event_name != 'schedule' || steps.quota.outputs.due != '0'
         with: { python-version: "3.12", cache: pip }
-      - run: sudo apt-get update && sudo apt-get install -y ffmpeg fonts-liberation
-      - run: pip install -r requirements.txt
+      - if: github.event_name != 'schedule' || steps.quota.outputs.due != '0'
+        run: sudo apt-get update && sudo apt-get install -y ffmpeg fonts-liberation
+      - if: github.event_name != 'schedule' || steps.quota.outputs.due != '0'
+        run: pip install -r requirements.txt
       - uses: actions/cache@v4
+        if: github.event_name != 'schedule' || steps.quota.outputs.due != '0'
         with:
           path: ~/.cache/huggingface
           key: whisper-small
-      - run: python -m pytest -q tests
+      - if: github.event_name != 'schedule' || steps.quota.outputs.due != '0'
+        run: python -m pytest -q tests
       - name: Claude CLI (optional - picks the best clip and writes the hook; without the secret the best score is used)
+        if: github.event_name != 'schedule' || steps.quota.outputs.due != '0'
         env:
           CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
         run: |
           if [ -n "$CLAUDE_CODE_OAUTH_TOKEN" ]; then npm install -g @anthropic-ai/claude-code && claude --version
           else echo "no CLAUDE_CODE_OAUTH_TOKEN secret: clips are picked by score"; fi
       - name: Clips -> 9:16 -> Buffer
+        if: github.event_name != 'schedule' || steps.quota.outputs.due != '0'
         env:
           CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
           BUFFER_API_KEY: ${{ secrets.BUFFER_API_KEY }}
@@ -47,6 +60,7 @@ jobs:
           CLOUDINARY_API_SECRET: ${{ secrets.CLOUDINARY_API_SECRET }}
           NAREZKI_BUFFER: ${{ github.event.inputs.mode || vars.NAREZKI_BUFFER || 'draft' }}
           NAREZKI_COUNT: ${{ github.event.inputs.count }}
+          NAREZKI_DAILY: ${{ github.event_name == 'schedule' && '1' || '' }}
         run: python run.py | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Save state (also after a failure, so the next run does not repeat a clip)
         if: always()

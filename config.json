@@ -16,6 +16,8 @@
   "shortlist": 8,
   "max_tries": 14,
   "per_run": 1,
+  "daily_slots": [12, 17, 21],
+  "tz_offset": 5,
   "claude_model": "sonnet",
   "claude_timeout": 240,
   "hashtags": "#twitch #стример #gaming #fyp"

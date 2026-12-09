@@ -5,6 +5,7 @@ Selection: a clip's score = its views / the channel's average viewers (so small 
 a channel that was posted in the last channel_cooldown_hours is skipped; the best `shortlist` clean clips (nudity check + transcript) go to Claude, which picks
 the funniest/most surprising and writes the hook. No Claude (no CLI/token/answer) = the best score with the viewers' title.
 Env: BUFFER_API_KEY, CLOUDINARY_CLOUD_NAME/API_KEY/API_SECRET, CLAUDE_CODE_OAUTH_TOKEN (optional).
+NAREZKI_DAILY = 1 (set by the cron runs) posts only what today's slots still owe (config daily_slots, tz_offset), see quota.py.
 NAREZKI_BUFFER = plan (default for anything unknown: lists the ranked candidates, downloads and sends nothing) | local (renders into out/, sends nothing, writes no state)
                  | draft | queue | now (Buffer). NAREZKI_COUNT overrides per_run.
 Dedup: state.json (committed by the workflow) remembers every clip that was posted, failed or rejected, so nothing is checked or sent twice."""
@@ -21,6 +22,7 @@ import requests
 
 import curate
 import media
+import quota
 from buffer_api import Buffer, BufferError, Cloudinary
 
 ROOT = Path(__file__).parent
@@ -102,6 +104,12 @@ def main(env=os.environ):
     mode = mode if mode in MODES else "plan"  # a typo must never turn into real publishing
     now, n = datetime.now(timezone.utc), int(env.get("NAREZKI_COUNT") or cfg["per_run"])
     state = json.loads(STATE.read_text(encoding="utf-8")) if STATE.exists() else {}
+    if env.get("NAREZKI_DAILY") and mode in POSTED:  # scheduled run: post only what the day still owes, one clip per run (a late day catches up hour by hour)
+        owed = quota.due(state, cfg, now)
+        print(f"daily quota: {owed} clip(s) owed")
+        if not owed:
+            return 0
+        n = min(n, owed)
     chans, avg = channels(cfg)
     ranked, clips = [], {}
     for rng in cfg["ranges"]:  # the freshest range first, the next one only while there are fewer candidates than the shortlist
