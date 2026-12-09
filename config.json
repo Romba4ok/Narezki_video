@@ -1,6 +1,7 @@
 {
   "ranking_url": "https://twitchtracker.com/channels/ranking/russian",
   "ranking_top": 25,
+  "avg_viewers": {"honeymad": 155925, "strogo": 28779, "nix": 34165, "shadowkekw": 26865, "evelone2004": 41872, "bratishkinoff": 12631, "recrent": 10438, "sasavot": 13052, "bysl4m": 14541, "deepins02": 18946, "dangerlyoha": 22177, "leva2k": 3734, "buster": 18384, "skywhywalker": 10252, "t2x2": 13051, "solo": 11355, "anarabdullaev": 21492, "welovegames": 4293, "ramzes": 14064, "chopperinho": 7259, "frametamer666": 4837, "melharucos": 4525, "ravshann": 12911, "steel": 7976},
   "channels": ["buster", "evelone2004", "shadowkekw", "deepins02", "bratishkinoff", "egorkreed", "nix", "mokrivskyi"],
   "block_words": ["1win", "fissure", "paragon", "casino", "kazino", "slot", "mellstroy"],
   "bad_title_words": ["18+", "порн", "секс", "sex", "nsfw", "хуй", "хуе", "пизд", "ебан", "ебат", "сиськ", "жопа", "писюл", "пенис", "голая", "голый", "голые", "голых", "голой", "голым", "обнаж", "**", "стриптиз", "strip"],

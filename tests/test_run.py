@@ -298,3 +298,12 @@ def test_main_without_a_series_posts_one_clip_and_a_failed_first_part_posts_noth
     assert run.main(env) == 1
     st = json.loads((tmp_path / "state.json").read_text(encoding="utf-8"))
     assert [v["status"] for v in st.values()] == ["error"]
+
+
+def test_channels_fall_back_to_the_saved_ranking_snapshot_when_the_site_blocks(monkeypatch):
+    def blocked(*a, **k):
+        raise run.requests.RequestException("403")
+    monkeypatch.setattr(run.requests, "get", blocked)
+    cfg = {"ranking_url": "u", "ranking_top": 2, "channels": ["manual"], "block_words": ["casino"], "avg_viewers": {"big": 9000, "casino1": 5, "small": 100, "third": 50}}
+    chans, avg = run.channels(cfg)
+    assert chans == ["manual", "big"] and avg["big"] == 9000  # top 2 of the snapshot (casino blocked after the cut): see ranking_top

@@ -48,8 +48,9 @@ def channels(cfg):
         ranking = parse_ranking(r.text)
     except requests.RequestException as e:
         print(f"ranking unavailable ({str(e)[:80]}), using config channels only")
-    if not ranking:
-        print("ranking gave no channels, using config channels only")
+    if not ranking:  # the runner is often blocked (403): the snapshot of the ranking kept in config.json (avg_viewers) stands in, refresh it by hand now and then
+        ranking = dict(cfg.get("avg_viewers", {}))
+        print(f"ranking gave no channels, using the saved snapshot ({len(ranking)} channels) and config channels")
     top = list(ranking)[:cfg["ranking_top"]]
     allowed = [c for c in dict.fromkeys(cfg["channels"] + top) if not any(w in c.lower() for w in cfg["block_words"])]
     print(f"channels ({len(allowed)}): {', '.join(allowed)}")
