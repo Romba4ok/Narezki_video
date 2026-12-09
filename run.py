@@ -91,8 +91,24 @@ def rank(clips, state, cfg, avg, now, factors=None):
     return list(best.values())
 
 
-def caption(clip, cfg, hook=None):
-    return f"{hook or clip.get('title') or ''}\n\n🎮 {clip['channel']} (Twitch)\n\n{cfg['hashtags']}"[:2200]
+def caption(clip, cfg, hook=None, part=None):
+    """part = (series title, i, n) puts '<title> · часть i/n' on top."""
+    head = f"{part[0]} · часть {part[1]}/{part[2]}\n" if part else ""
+    return f"{head}{hook or clip.get('title') or ''}\n\n🎮 {clip['channel']} (Twitch)\n\n{cfg['hashtags']}"[:2200]
+
+
+def pending_parts(state, cfg, now):
+    """Parts of series that are rendered and uploaded but not posted yet (status 'series'), oldest series first, in watching order. A series older than
+    series_ttl_hours is dropped: a half-told story from last week is not worth posting. -> [(clip id, record)]"""
+    since = now - timedelta(hours=cfg.get("series_ttl_hours", 72))
+    live = [(k, v) for k, v in state.items() if v.get("status") == "series" and v.get("pending") and datetime.fromisoformat(v["series"]["created"]) > since]
+    return sorted(live, key=lambda kv: (kv[1]["series"]["created"], kv[1]["series"]["i"]))
+
+
+def series_recent(state, cfg, now):
+    """True when a series was started within series_every_hours (series are a seasoning, not every day's menu)."""
+    since = now - timedelta(hours=cfg.get("series_every_hours", 72))
+    return any(datetime.fromisoformat(v["series"]["created"]) > since for v in state.values() if v.get("series"))
 
 
 def download(url, folder):
@@ -130,6 +146,29 @@ def main(env=os.environ):
             print(f"stats refreshed for {touched} posts")
         except (BufferError, KeyError, TypeError, ValueError) as e:
             print(f"stats not refreshed ({type(e).__name__}: {str(e)[:120]})")
+    done = failed = 0
+
+    def write_state():
+        if mode != "local":  # a local test run never touches the state the schedule relies on
+            STATE.write_text(json.dumps(state, ensure_ascii=False, indent=1), encoding="utf-8")
+
+    if mode in POSTED:  # the next parts of a series that is being told come before any new clip
+        for cid, rec in pending_parts(state, cfg, now):
+            if n <= 0:
+                break
+            p = rec.pop("pending")
+            try:
+                rec.update(status=mode, post_id=buf.create_post(ch["id"], p["text"], p["url"], mode), at=now.isoformat())
+                done += 1
+            except BufferError as e:
+                rec.update(status="error", error=f"{type(e).__name__}: {str(e)[:150]}", at=now.isoformat())  # never retried: a half-done post must not duplicate
+                failed += 1
+            write_state()
+            n -= 1
+            print(f"series part {rec['series']['i']}/{rec['series']['n']} of «{rec['series']['title']}': {rec['status']}")
+        if n <= 0:
+            print(f"done={done} failed={failed}")
+            return 1 if failed else 0
     factors, lessons = learn.channel_factors(state, now), learn.lessons(state, now)
     print(f"learned channel multipliers: { {k: round(v, 2) for k, v in factors.items()} or 'none yet'}")
     chans, avg = channels(cfg)
@@ -146,11 +185,9 @@ def main(env=os.environ):
         return 0
 
     def save(c, **rec):
-        if mode != "local":  # a local test run never touches the state the schedule relies on
-            state[c["id"]] = dict(rec, channel=c["channel"], title=c.get("title"), at=now.isoformat())
-            STATE.write_text(json.dumps(state, ensure_ascii=False, indent=1), encoding="utf-8")
+        state[c["id"]] = dict(rec, channel=c["channel"], title=c.get("title"), at=now.isoformat())
+        write_state()
 
-    done = failed = 0
     with tempfile.TemporaryDirectory() as work:
         ready = []  # clean clips with their transcript. shortcut: clips that were checked but not picked are checked again next run, cache them if the runs get slow
         for c in ranked[:cfg["max_tries"]]:
@@ -171,24 +208,78 @@ def main(env=os.environ):
         if not ready:
             print("no clean clips this run")
             return 0
+        byid = {str(c["id"]): c for c in ready}
+
+        def render(cid, hook, trim, label=None):
+            """-> (path, final length). The mp4 goes to out/ in local mode, otherwise to the temp folder (Cloudinary keeps it for Buffer)."""
+            c = byid[cid]
+            dst = ROOT / "out" / f"{c['channel']}_{cid}.mp4" if mode == "local" else Path(work) / f"{cid}.mp4"
+            dst.parent.mkdir(exist_ok=True)
+            start, end = trim or (0.0, None)
+            media.render(c["src"], dst, c["folder"], hook or c.get("title") or "", label or c["channel"], c["words"], c["duration"], start, end)
+            return dst, round((trim[1] - trim[0]) if trim else c["duration"], 1)
+
+        if cfg.get("series") and n >= 1 and len(ready) >= 2 and not pending_parts(state, cfg, now) and not series_recent(state, cfg, now):
+            try:  # a theme that joins 2-3 clips: part 1 goes out now, the rest in the next slots (pending in state.json)
+                found = curate.group(ready, cfg, lessons=lessons)
+            except (RuntimeError, ValueError, subprocess.TimeoutExpired, OSError) as e:
+                found = None
+                print(f"no series ({type(e).__name__}: {str(e)[:100]})")
+            if not found:
+                print("no series: Claude found no common theme among the clips")
+            else:
+                title, parts = found
+                print(f"series «{title}»:", [(cid, hook, trim) for cid, hook, trim in parts])
+                sid, N, made = f"s{parts[0][0]}", len(parts), []
+                try:
+                    for i, (cid, hook, trim) in enumerate(parts, 1):
+                        dst, length = render(cid, hook, trim, f"{byid[cid]['channel']} · часть {i}/{N}")
+                        made.append((cid, hook, trim, length, dst, None if mode == "local" else cloud.upload(dst, f"narezki/{cid}")))
+                except (BufferError, subprocess.CalledProcessError, OSError, ValueError) as e:
+                    made = []  # nothing was posted or saved yet: the clips stay candidates and are posted one by one below
+                    print(f"series dropped ({type(e).__name__}: {str(e)[:120]})")
+                if made:
+                    def part_rec(i, cid, hook, trim, length):
+                        return dict(hook=hook, trim=trim, duration=length, score=round(byid[cid]["score"], 2),
+                                    series=dict(id=sid, title=title, i=i, n=N, created=now.isoformat()))
+                    for i, (cid, hook, trim, length, dst, url) in enumerate(made, 1):
+                        c = byid[cid]
+                        text = caption(c, cfg, hook, (title, i, N))
+                        if mode == "local":
+                            print(f"  -> {dst}  part {i}/{N} hook: {hook}  trim: {trim}")
+                        elif i == 1:
+                            try:
+                                save(c, status=mode, post_id=buf.create_post(ch["id"], text, url, mode), **part_rec(i, cid, hook, trim, length))
+                            except BufferError as e:
+                                failed += 1
+                                save(c, status="error", error=f"{type(e).__name__}: {str(e)[:150]}")
+                                print(f"  FAILED {cid}: {e}")
+                                break  # the series is not told without its first part: the other clips stay candidates
+                        else:
+                            save(c, status="series", pending=dict(url=url, text=text), **part_rec(i, cid, hook, trim, length))
+                    else:
+                        done += 1
+                    n -= 1
+                    for cid, *_ in made:
+                        del byid[cid]
+                    ready = [c for c in ready if str(c["id"]) in byid]
+        if n <= 0 or not ready:
+            print(f"done={done} failed={failed}")
+            return 1 if failed else 0
         try:
             picks = curate.choose(ready, n, cfg, lessons=lessons)
             print("claude picked:", picks)
         except (RuntimeError, ValueError, subprocess.TimeoutExpired, OSError) as e:
             print(f"claude unavailable ({type(e).__name__}: {str(e)[:100]}), using the best score")
             picks = [(str(c["id"]), None, None) for c in ready[:n]]
-        byid = {str(c["id"]): c for c in ready}
         for cid, hook, trim in picks:
             c = byid[cid]
             try:
-                dst = ROOT / "out" / f"{c['channel']}_{cid}.mp4" if mode == "local" else Path(work) / f"{cid}.mp4"
-                dst.parent.mkdir(exist_ok=True)
-                start, end = trim or (0.0, None)
-                media.render(c["src"], dst, c["folder"], hook or c.get("title") or "", c["channel"], c["words"], c["duration"], start, end)
+                dst, length = render(cid, hook, trim)
                 if mode == "local":
                     print(f"  -> {dst}  hook: {hook}  trim: {trim}")
                 else:
-                    save(c, status=mode, hook=hook, trim=trim, duration=round((trim[1] - trim[0]) if trim else c["duration"], 1), score=round(c["score"], 2),
+                    save(c, status=mode, hook=hook, trim=trim, duration=length, score=round(c["score"], 2),
                          post_id=buf.create_post(ch["id"], caption(c, cfg, hook), cloud.upload(dst, f"narezki/{cid}"), mode))
                 done += 1
             except (BufferError, subprocess.CalledProcessError, OSError, ValueError) as e:

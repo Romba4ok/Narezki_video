@@ -1,3 +1,4 @@
+import json
 import shutil
 import subprocess
 import sys
@@ -202,3 +203,98 @@ def test_buffer_sent_metrics_maps_post_to_lowercase_metric_types():
         {"node": {"id": "p1", "metrics": [{"type": "views", "name": "Views", "value": 12.0, "unit": "count"}, {"type": "averageTimeWatched", "value": 4.5}]}},
         {"node": {"id": "p2", "metrics": None}}]}}
     assert b.sent_metrics("o", "c") == {"p1": {"views": 12.0, "averagetimewatched": 4.5}}
+
+
+GROUP_ITEMS = [{"id": i, "channel": c, "view_count": 5, "score": 1.0, "duration": 40, "title": "t", "text": "x", "words": WORDS} for i, c in ((1, "a"), (2, "b"), (3, "c"))]
+
+
+def test_group_returns_a_valid_series_or_none():
+    ok = lambda p, c: '{"series":{"title":"Баги недели","parts":[{"id":"2","hook":"Хук хук","start":3,"end":30},{"id":"1","hook":"Хук два","start":0,"end":40},{"id":"9","hook":"x"}]}}'  # noqa: E731
+    assert curate.group(GROUP_ITEMS, {}, ok) == ("Баги недели", [("2", "Хук хук", (3.0, 30.0)), ("1", "Хук два", None)])  # unknown id dropped, whole clip = no trim
+    assert curate.group(GROUP_ITEMS, {}, lambda p, c: '{"series": null}') is None
+    one = lambda p, c: '{"series":{"title":"Баги недели","parts":[{"id":"2","hook":"Хук хук"}]}}'  # noqa: E731
+    assert curate.group(GROUP_ITEMS, {}, one) is None  # a series needs at least two parts
+    swear = lambda p, c: '{"series":{"title":"ну и хуйня","parts":[{"id":"2","hook":"Хук хук"},{"id":"1","hook":"Хук два"}]}}'  # noqa: E731
+    assert curate.group(GROUP_ITEMS, {}, swear) is None
+    with pytest.raises(ValueError):
+        curate.group(GROUP_ITEMS, {}, lambda p, c: "нет")
+
+
+def test_caption_puts_the_series_part_on_top():
+    assert run.caption(clip("a"), CFG, "Хук", ("Баги", 2, 3)).startswith("Баги · часть 2/3\nХук")
+
+
+SCFG = {"series_ttl_hours": 72, "series_every_hours": 72}
+
+
+def part(i, created, status="series", **kw):
+    return dict({"status": status, "channel": "x", "at": created.isoformat(), "pending": {"url": f"u{i}", "text": f"t{i}"},
+                 "series": {"id": "s", "title": "T", "i": i, "n": 3, "created": created.isoformat()}}, **kw)
+
+
+def test_pending_parts_in_order_and_dropped_after_ttl():
+    t = NOW - timedelta(hours=5)
+    state = {"c3": part(3, t), "c2": part(2, t), "c1": part(1, t, status="now", pending=None), "old": part(2, NOW - timedelta(hours=100))}
+    assert [k for k, _ in run.pending_parts(state, SCFG, NOW)] == ["c2", "c3"]  # posted part and a stale series are not pending
+    assert run.series_recent(state, SCFG, NOW) and not run.series_recent({"old": state["old"]}, SCFG, NOW)
+
+
+def fake_main_env(tmp_path, monkeypatch, posts):
+    class FakeBuf:
+        def __init__(self, key): pass
+        def tiktok_channel(self): return {"id": "ch", "org": "org"}
+        def sent_metrics(self, *a): return {}
+        def create_post(self, channel_id, text, url, mode):
+            posts.append((text, url, mode))
+            return f"post{len(posts)}"
+
+    class FakeCloud:
+        def __init__(self, *a): pass
+        def upload(self, path, public_id): return f"https://cdn/{public_id}.mp4"
+
+    monkeypatch.setattr(run, "STATE", tmp_path / "state.json")
+    monkeypatch.setattr(run, "Buffer", FakeBuf)
+    monkeypatch.setattr(run, "Cloudinary", FakeCloud)
+    monkeypatch.setattr(run.media, "render", lambda src, dst, *a, **k: Path(dst).write_bytes(b"x"))
+    return {"NAREZKI_BUFFER": "now", "BUFFER_API_KEY": "k", "CLOUDINARY_CLOUD_NAME": "c", "CLOUDINARY_API_KEY": "k", "CLOUDINARY_API_SECRET": "s"}
+
+
+def test_main_tells_a_series_part_by_part_across_runs(tmp_path, monkeypatch):
+    posts = []
+    env = fake_main_env(tmp_path, monkeypatch, posts)
+    monkeypatch.setattr(run, "channels", lambda cfg: (["a", "b", "c"], {}))
+    monkeypatch.setattr(run, "list_clips", lambda ch, rng: [{"id": f"id-{ch}", "channel": ch, "url": "u", "duration": 40, "view_count": 9000, "title": "t"}])
+    monkeypatch.setattr(run, "prepare", lambda c, cfg, folder: (Path("src.mp4"), WORDS, None))
+    monkeypatch.setattr(run.curate, "group", lambda items, cfg, lessons="": ("Баги недели", [(str(c["id"]), f"Хук {c['channel']}", None) for c in items[:3]]))
+    assert run.main(env) == 0
+    assert len(posts) == 1 and posts[0][0].startswith("Баги недели · часть 1/3") and posts[0][2] == "now"
+    st = json.loads((tmp_path / "state.json").read_text(encoding="utf-8"))
+    assert sorted(v["status"] for v in st.values()) == ["now", "series", "series"] and all(v["series"]["n"] == 3 for v in st.values())
+    # next run: the next part goes out first, no channel is even looked at
+    monkeypatch.setattr(run, "channels", lambda cfg: pytest.fail("a pending part must be posted before looking for clips"))
+    assert run.main(env) == 0
+    assert posts[1][0].startswith("Баги недели · часть 2/3")
+    assert run.main(env) == 0 and posts[2][0].startswith("Баги недели · часть 3/3")
+    st = json.loads((tmp_path / "state.json").read_text(encoding="utf-8"))
+    assert {v["status"] for v in st.values()} == {"now"} and not any(v.get("pending") for v in st.values())
+
+
+def test_main_without_a_series_posts_one_clip_and_a_failed_first_part_posts_nothing_else(tmp_path, monkeypatch):
+    posts = []
+    env = fake_main_env(tmp_path, monkeypatch, posts)
+    monkeypatch.setattr(run, "channels", lambda cfg: (["a", "b"], {}))
+    monkeypatch.setattr(run, "list_clips", lambda ch, rng: [{"id": f"id-{ch}", "channel": ch, "url": "u", "duration": 40, "view_count": 9000, "title": "t"}])
+    monkeypatch.setattr(run, "prepare", lambda c, cfg, folder: (Path("src.mp4"), WORDS, None))
+    monkeypatch.setattr(run.curate, "group", lambda items, cfg, lessons="": None)
+    monkeypatch.setattr(run.curate, "choose", lambda items, n, cfg, lessons="": [(str(items[0]["id"]), "Один хук", None)])
+    assert run.main(env) == 0 and len(posts) == 1 and posts[0][0].startswith("Один хук")
+    # a series whose first part Buffer refuses: error recorded, the other clips are not saved as pending
+    (tmp_path / "state.json").unlink()
+    monkeypatch.setattr(run.curate, "group", lambda items, cfg, lessons="": ("Баги", [(str(c["id"]), "Хук хук", None) for c in items[:2]]))
+
+    def boom(self, *a):
+        raise run.BufferError("nope")
+    monkeypatch.setattr(run.Buffer, "create_post", boom)
+    assert run.main(env) == 1
+    st = json.loads((tmp_path / "state.json").read_text(encoding="utf-8"))
+    assert [v["status"] for v in st.values()] == ["error"]
