@@ -70,12 +70,21 @@ def ass(title, channel, words, duration, per_chunk=4):
     return head + "\n".join(ev) + "\n"
 
 
-def render(src, dst, folder, title, channel, words, duration):
-    """-> dst, 1080x1920 H.264/AAC 30 fps. Raises when the result is not 1080x1920 with sound."""
-    (Path(folder) / "subs.ass").write_text(ass(title, channel, words, duration), encoding="utf-8")
+def window(words, start, end):
+    """The words inside [start, end] with times counted from `start` (a word cut by the window edge is dropped)."""
+    return [(max(a - start, 0.0), b - start, w) for a, b, w in words if a >= start - 0.05 and b <= end + 0.3]
+
+
+def render(src, dst, folder, title, channel, words, duration, start=0.0, end=None):
+    """-> dst, 1080x1920 H.264/AAC 30 fps. start/end (seconds of the source) cut the clip to its best part. Raises when the result is not 1080x1920 with sound."""
+    end = duration if end is None else min(end, duration)
+    length = end - start
+    if (start, end) != (0.0, duration):
+        words = window(words, start, end)
+    (Path(folder) / "subs.ass").write_text(ass(title, channel, words, length), encoding="utf-8")
     fc = ("[0:v]split[a][b];[a]scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,boxblur=40:6,eq=brightness=-0.15[bg];"
           "[b]scale=1080:-2[fg];[bg][fg]overlay=0:(H-h)/2-100,fps=30,subtitles=subs.ass,format=yuv420p[v]")
-    subprocess.run(["ffmpeg", "-v", "error", "-y", "-i", str(src), "-filter_complex", fc, "-map", "[v]", "-map", "0:a:0",
+    subprocess.run(["ffmpeg", "-v", "error", "-y", "-ss", f"{start:.2f}", "-t", f"{length:.2f}", "-i", str(src), "-filter_complex", fc, "-map", "[v]", "-map", "0:a:0",
                     "-c:v", "libx264", "-preset", "veryfast", "-crf", "21", "-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart", str(dst)],
                    check=True, cwd=folder)  # cwd: the subtitles filter takes a relative path (a Windows drive colon breaks the filter syntax)
     import json

@@ -13,6 +13,7 @@
   "default_avg": 5000,
   "min_avg": 500,
   "channel_cooldown_hours": 24,
+  "fresh_hours": 72,
   "shortlist": 8,
   "max_tries": 14,
   "per_run": 1,

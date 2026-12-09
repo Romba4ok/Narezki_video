@@ -1,9 +1,10 @@
 """Narezki: clips of the most watched Russian-speaking Twitch channels -> checks -> Claude picks the best -> 9:16 mp4 with hook title and subtitles -> Buffer (TikTok).
 python run.py. No Twitch API key: the channel list (with average viewers) is refreshed on every run from the TwitchTracker Russian ranking, clips are listed and
 downloaded with yt-dlp.
-Selection: a clip's score = its views / the channel's average viewers (so small channels with a strong clip beat a big channel's average one); one clip per channel,
+Selection: a clip's score = its views / the channel's average viewers x freshness (age) x the channel's multiplier learned from our own TikTok views (learn.py: Buffer post
+metrics refreshed at every run, or a manual views.csv `clip_id,views`); one clip per channel,
 a channel that was posted in the last channel_cooldown_hours is skipped; the best `shortlist` clean clips (nudity check + transcript) go to Claude, which picks
-the funniest/most surprising and writes the hook. No Claude (no CLI/token/answer) = the best score with the viewers' title.
+the funniest/most surprising, writes the hook and cuts the clip to its best 12-35 s (start/end from the timed transcript), seeing the best/worst of our past posts. No Claude (no CLI/token/answer) = the best score with the viewers' title.
 Env: BUFFER_API_KEY, CLOUDINARY_CLOUD_NAME/API_KEY/API_SECRET, CLAUDE_CODE_OAUTH_TOKEN (optional).
 NAREZKI_DAILY = 1 (set by the cron runs) posts only what today's slots still owe (config daily_slots, tz_offset), see quota.py.
 NAREZKI_BUFFER = plan (default for anything unknown: lists the ranked candidates, downloads and sends nothing) | local (renders into out/, sends nothing, writes no state)
@@ -21,6 +22,7 @@ from pathlib import Path
 import requests
 
 import curate
+import learn
 import media
 import quota
 from buffer_api import Buffer, BufferError, Cloudinary
@@ -70,12 +72,20 @@ def pick(clips, seen, cfg):
             and not any(w in (c.get("title") or "").lower() for w in cfg["bad_title_words"])]
 
 
-def rank(clips, state, cfg, avg, now):
-    """New clips scored by views / channel average viewers, best clip per channel, channels posted within the cooldown skipped. Best score first."""
+def freshness(clip, cfg, now):
+    """1 for a brand new clip, 0.5 at `fresh_hours` old: what is being watched right now beats last week's hit. 1 when the age is unknown."""
+    ts = clip.get("timestamp")
+    return 1.0 if not ts else 1 / (1 + max(now.timestamp() - ts, 0) / 3600 / cfg.get("fresh_hours", 72))
+
+
+def rank(clips, state, cfg, avg, now, factors=None):
+    """New clips scored by views / channel average viewers x freshness x the channel's multiplier learned from our own TikTok views (learn.py),
+    best clip per channel, channels posted within the cooldown skipped. Best score first."""
     since = now - timedelta(hours=cfg["channel_cooldown_hours"])
     cool = {v.get("channel") for v in state.values() if v.get("status") in POSTED and datetime.fromisoformat(v["at"]) > since}
-    best = {}
-    for c in sorted((dict(c, score=c["view_count"] / max(avg.get(c["channel"], cfg["default_avg"]), cfg["min_avg"]))
+    factors, best = factors or {}, {}
+    for c in sorted((dict(c, score=c["view_count"] / max(avg.get(c["channel"], cfg["default_avg"]), cfg["min_avg"])
+                          * freshness(c, cfg, now) * factors.get(c["channel"], 1.0))
                      for c in pick(clips, state, cfg) if c["channel"] not in cool), key=lambda c: -c["score"]):
         best.setdefault(c["channel"], c)
     return list(best.values())
@@ -110,11 +120,23 @@ def main(env=os.environ):
         if not owed:
             return 0
         n = min(n, owed)
+    if mode in POSTED:
+        buf = Buffer(env["BUFFER_API_KEY"])
+        ch = buf.tiktok_channel()
+        cloud = Cloudinary(env["CLOUDINARY_CLOUD_NAME"], env["CLOUDINARY_API_KEY"], env["CLOUDINARY_API_SECRET"])
+        try:  # views of the clips we posted: they steer the channel multipliers and Claude's prompt. Never blocks a post
+            touched = learn.refresh(state, buf.sent_metrics(ch["org"], ch["id"]), now, ROOT / "views.csv")
+            STATE.write_text(json.dumps(state, ensure_ascii=False, indent=1), encoding="utf-8")
+            print(f"stats refreshed for {touched} posts")
+        except (BufferError, KeyError, TypeError, ValueError) as e:
+            print(f"stats not refreshed ({type(e).__name__}: {str(e)[:120]})")
+    factors, lessons = learn.channel_factors(state, now), learn.lessons(state, now)
+    print(f"learned channel multipliers: { {k: round(v, 2) for k, v in factors.items()} or 'none yet'}")
     chans, avg = channels(cfg)
     ranked, clips = [], {}
     for rng in cfg["ranges"]:  # the freshest range first, the next one only while there are fewer candidates than the shortlist
         clips.update({c["id"]: c for ch in chans for c in list_clips(ch, rng)})
-        ranked = rank(list(clips.values()), state, cfg, avg, now)
+        ranked = rank(list(clips.values()), state, cfg, avg, now, factors)
         if len(ranked) >= cfg["shortlist"]:
             break
     print(f"mode={mode} candidates={len(ranked)}")
@@ -122,10 +144,6 @@ def main(env=os.environ):
         for c in ranked[:cfg["shortlist"]]:
             print(f"- {c['id']} {c['channel']} score {c['score']:.1f} ({c['view_count']} views) {c['duration']}s: {c.get('title')}")
         return 0
-    if mode in POSTED:
-        buf = Buffer(env["BUFFER_API_KEY"])
-        ch = buf.tiktok_channel()
-        cloud = Cloudinary(env["CLOUDINARY_CLOUD_NAME"], env["CLOUDINARY_API_KEY"], env["CLOUDINARY_API_SECRET"])
 
     def save(c, **rec):
         if mode != "local":  # a local test run never touches the state the schedule relies on
@@ -154,22 +172,24 @@ def main(env=os.environ):
             print("no clean clips this run")
             return 0
         try:
-            picks = curate.choose(ready, n, cfg)
+            picks = curate.choose(ready, n, cfg, lessons=lessons)
             print("claude picked:", picks)
         except (RuntimeError, ValueError, subprocess.TimeoutExpired, OSError) as e:
             print(f"claude unavailable ({type(e).__name__}: {str(e)[:100]}), using the best score")
-            picks = [(str(c["id"]), None) for c in ready[:n]]
+            picks = [(str(c["id"]), None, None) for c in ready[:n]]
         byid = {str(c["id"]): c for c in ready}
-        for cid, hook in picks:
+        for cid, hook, trim in picks:
             c = byid[cid]
             try:
                 dst = ROOT / "out" / f"{c['channel']}_{cid}.mp4" if mode == "local" else Path(work) / f"{cid}.mp4"
                 dst.parent.mkdir(exist_ok=True)
-                media.render(c["src"], dst, c["folder"], hook or c.get("title") or "", c["channel"], c["words"], c["duration"])
+                start, end = trim or (0.0, None)
+                media.render(c["src"], dst, c["folder"], hook or c.get("title") or "", c["channel"], c["words"], c["duration"], start, end)
                 if mode == "local":
-                    print(f"  -> {dst}  hook: {hook}")
+                    print(f"  -> {dst}  hook: {hook}  trim: {trim}")
                 else:
-                    save(c, status=mode, hook=hook, post_id=buf.create_post(ch["id"], caption(c, cfg, hook), cloud.upload(dst, f"narezki/{cid}"), mode))
+                    save(c, status=mode, hook=hook, trim=trim, duration=round((trim[1] - trim[0]) if trim else c["duration"], 1), score=round(c["score"], 2),
+                         post_id=buf.create_post(ch["id"], caption(c, cfg, hook), cloud.upload(dst, f"narezki/{cid}"), mode))
                 done += 1
             except (BufferError, subprocess.CalledProcessError, OSError, ValueError) as e:
                 failed += 1

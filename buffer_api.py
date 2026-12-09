@@ -9,6 +9,9 @@ API = "https://api.buffer.com"
 Q_ORGS = "query { account { organizations { id name } } }"
 Q_CHANNELS = ("query($o: OrganizationId!) { channels(input: {organizationId: $o}) "
               "{ id name displayName service isDisconnected isLocked } }")
+# Per-post metrics need a personal API key (insightsRead); Buffer refreshes them daily for ~30 days after sending. Field names follow developers.buffer.com/guides/post-metrics.html
+Q_METRICS = """query($o: OrganizationId!, $c: [ChannelId!], $n: Int) { posts(first: $n, input: {organizationId: $o, filter: {status: [sent], channelIds: $c}}) {
+  edges { node { id metricsUpdatedAt metrics { type name value unit } } } } }"""
 M_POST = """mutation($input: CreatePostInput!) { createPost(input: $input) {
   ... on PostActionSuccess { post { id } }
   ... on MutationError { message } } }"""
@@ -50,7 +53,7 @@ class Buffer:
                 if str(ch.get("service", "")).lower() == "tiktok":
                     if ch["isDisconnected"] or ch["isLocked"]:
                         raise BufferError("TikTok channel is disconnected or locked in Buffer: reconnect it")
-                    return ch  # shortcut: the first TikTok channel, upgrade to a channel_id in config when there are several
+                    return dict(ch, org=org["id"])  # shortcut: the first TikTok channel, upgrade to a channel_id in config when there are several
         raise BufferError("no TikTok channel connected to this Buffer account")
 
     def create_post(self, channel_id, text, url, mode):
@@ -64,6 +67,15 @@ class Buffer:
         if "post" not in res:
             raise BufferError(res.get("message", "createPost failed")[:200])
         return res["post"]["id"]
+
+    def sent_metrics(self, org, channel_id, n=50):
+        """{post id: {metric type (lower case): value}} of the last `n` sent posts that already have metrics (Buffer fills them in about a day after sending)."""
+        out = {}
+        for e in self.gql(Q_METRICS, {"o": org, "c": [channel_id], "n": n})["posts"]["edges"]:
+            node = e["node"]
+            if node.get("metrics"):
+                out[node["id"]] = {str(m.get("type") or m.get("name")).lower(): m.get("value") for m in node["metrics"]}
+        return out
 
 
 class Cloudinary:
